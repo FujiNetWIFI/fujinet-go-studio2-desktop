@@ -353,7 +353,8 @@ the GNOME and KDE apps on the computer.
 
 <!-- only: macos -->
 
-On a Mac this window is called **Settings** (in the app menu).
+On a Mac this window is called **Settings** (in the app menu), and has a
+pane for each of Machine, Display, Audio, Input and FujiNet.
 
 <!-- end -->
 
@@ -370,12 +371,14 @@ On Windows this window is called **Settings** (in the Machine menu).
 - **Use the BIOS**: off, the app's own stand-in runs instead. It boots
   CONFIG and FujiNet apps, not games (setting `use_bios`).
 
+<!-- context: prefs/Display -->
 ## Display settings
 
 - **Aspect**: *Television* or *Square pixels* (setting `aspect`).
 - **Smooth scaling**: blend the pixels when the picture is stretched (setting
   `smooth`).
 
+<!-- context: prefs/Audio -->
 ## Audio settings
 
 - **Enable audio**: open the system audio device (setting `enable_audio`).
@@ -397,6 +400,7 @@ On Windows this window is called **Settings** (in the Machine menu).
 - **Open Controllers**: opens the [Controllers window](#controllers-window),
   where the controls are changed.
 
+<!-- context: prefs/FujiNet -->
 ## FujiNet settings
 
 - **Enable FujiNet**: run the built-in FujiNet (setting `enable_fujinet`).

@@ -16,6 +16,7 @@
 #import "KeyForward.h"
 #import "controllers/ControllersWindow.h"
 #import "debugger/DebuggerWindow.h"
+#import "SettingsWindow.h"
 #import "help/HelpWindow.h"
 
 #include <stdlib.h>
@@ -132,21 +133,14 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     unsigned _toastGeneration;
     NSUInteger _toastSerial;
 
-    NSMenuItem *_aspectItem;
+    NSMenuItem *_aspectItem, *_smoothItem;
 
     /* an open panel with an "All files" choice, while it runs */
     NSOpenPanel *_panel;
     NSArray<UTType *> *_panelTypes;
 
-    NSWindow *_settingsWindow;
-    BOOL _sessionDirty;
-    NSPopUpButton *_aspectPopup;
-    NSStackView *_padRowsStack;     /* Settings: one row per connected gamepad */
-    NSTextField *_biosStatus;
-    NSButton *_biosImport;
-    NSTextField *_webUiLabel, *_externalField;
-    NSTimer *_settingsTimer;
-    unsigned _padGeneration;
+    Studio2SettingsWindow *_settings;
+    BOOL _terminating;
 
     NSWindow *_logWindow;
     NSTextView *_logView;
@@ -381,6 +375,7 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
 - (void)applicationWillTerminate:(NSNotification *)note
 {
     (void)note;
+    _terminating = YES;
     /* Close the windows while the session is alive: AppKit closes them after
      * this returns, and their resign-key / will-close handlers use it. */
     _window.delegate = nil;
@@ -388,7 +383,6 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
         if (w != _window) [w close];
     [_statusTimer invalidate];
     [_sysactTimer invalidate];
-    [_settingsTimer invalidate];
     [_logTimer invalidate];
     [_display stop];
     if (_activity) {
@@ -466,8 +460,8 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     [view addItem:[NSMenuItem separatorItem]];
     _aspectItem = [self item:view title:@"TV Aspect" action:@selector(toggleAspect:) key:@""];
     [_aspectItem setState:(studio2session_get_int(_session, "aspect", 0) == 0 ? NSControlStateValueOn : NSControlStateValueOff)];
-    NSMenuItem *sm = [self item:view title:@"Smooth Scaling" action:@selector(toggleSmooth:) key:@""];
-    [sm setState:(studio2session_get_int(_session, "smooth", 0) ? NSControlStateValueOn : NSControlStateValueOff)];
+    _smoothItem = [self item:view title:@"Smooth Scaling" action:@selector(toggleSmooth:) key:@""];
+    [_smoothItem setState:(studio2session_get_int(_session, "smooth", 0) ? NSControlStateValueOn : NSControlStateValueOff)];
     /* F11 toggles it too, from the machine's window (see Studio2ContentView). */
     NSMenuItem *fs = [view addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     [fs setKeyEquivalentModifierMask:NSEventModifierFlagControl | NSEventModifierFlagCommand];
@@ -575,7 +569,7 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
     const int idx = studio2session_import_bios(_session, [path fileSystemRepresentation], msg, sizeof msg);
     [self alert:(idx >= 0 ? @"BIOS imported" : @"Import failed")
            text:(msg[0] ? [NSString stringWithUTF8String:msg] : [self lastError])];
-    [self refreshMachineSettings];
+    [_settings refreshMachine];
     return idx;
 }
 
@@ -678,14 +672,16 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
 
 /* The BIOS boots at the next power cycle. From Settings, that is the one the
  * window's closing does. */
-- (void)importBios:(id)sender
+- (BOOL)importPickedBios
 {
     NSString *path = [self pickBios];
-    if (!path) return;
-    const int idx = [self importBiosAtPath:path];
-    if (idx < 0 || sender != _biosImport) return;
-    _sessionDirty = YES;
-    [self refreshMachineSettings];
+    return path && [self importBiosAtPath:path] >= 0;
+}
+
+- (void)importBios:(id)sender
+{
+    (void)sender;
+    [self importPickedBios];
 }
 
 /* The "needs the BIOS" alert's action: import, then the power cycle that
@@ -740,350 +736,79 @@ static NSArray<UTType *> *typesForExtensions(NSArray<NSString *> *exts)
 - (void)toggleDebugger:(id)sender { (void)sender; [Studio2DebuggerWindow toggleForSession:_session]; }
 
 /* aspect 0: the TV's 4:3 (the default); 1: square pixels. */
-- (void)setAspect:(int)aspect
+/* The picture and the View menu follow the settings. aspect 0: a TV's
+ * proportions (the default); 1: square pixels. */
+- (void)applyDisplay
 {
-    studio2session_set_int(_session, "aspect", aspect);
-    [_display setTvAspect:aspect == 0];
-    [_aspectItem setState:(aspect == 0 ? NSControlStateValueOn : NSControlStateValueOff)];
-    if (_aspectPopup) [_aspectPopup selectItemAtIndex:aspect];
+    const BOOL tv = studio2session_get_int(_session, "aspect", 0) == 0;
+    const BOOL smooth = studio2session_get_int(_session, "smooth", 0) != 0;
+    [_display setTvAspect:tv];
+    [_display setSmooth:smooth];
+    [_aspectItem setState:(tv ? NSControlStateValueOn : NSControlStateValueOff)];
+    [_smoothItem setState:(smooth ? NSControlStateValueOn : NSControlStateValueOff)];
 }
 
 - (void)toggleAspect:(id)sender
 {
     (void)sender;
-    [self setAspect:studio2session_get_int(_session, "aspect", 0) == 0 ? 1 : 0];
+    studio2session_set_int(_session, "aspect", studio2session_get_int(_session, "aspect", 0) == 0);
+    [self applyDisplay];
+    [_settings refreshDisplay];
 }
 
 - (void)toggleSmooth:(id)sender
 {
-    NSMenuItem *item = sender;
-    const BOOL on = ([item state] != NSControlStateValueOn);
-    [item setState:(on ? NSControlStateValueOn : NSControlStateValueOff)];
-    [_display setSmooth:on];
-    studio2session_set_int(_session, "smooth", on ? 1 : 0);
-}
-
-/* ---- settings ----------------------------------------------------------------
- *
- * Same keys and defaults as the other frontends' Preferences, so a machine
- * configured in one comes up the same in another. The analog stick, the
- * picture and the volume apply live; the BIOS choice power-cycles the
- * machine, and the host options restart the session, when the window closes
- * (studio2session_restart does whichever the changes need).
- */
-
-- (NSTextField *)sectionLabel:(NSString *)title
-{
-    NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
-    return label;
-}
-
-- (NSTextField *)note:(NSString *)text
-{
-    NSTextField *n = [NSTextField labelWithString:text];
-    n.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    n.textColor = NSColor.secondaryLabelColor;
-    return n;
-}
-
-- (NSButton *)checkBoxForKey:(const char *)key title:(NSString *)title fallback:(int)def
-{
-    NSButton *box = [NSButton checkboxWithTitle:title target:self action:@selector(settingChanged:)];
-    box.state = studio2session_get_int(_session, key, def) ? NSControlStateValueOn : NSControlStateValueOff;
-    box.identifier = @(key);
-    return box;
-}
-
-/* What the BIOS row says: which images are imported, or that none is and
- * what that means. */
-- (NSString *)biosStatusText
-{
-    if (!studio2session_have_bios(_session))
-        return @"Not imported — CONFIG and FujiNet apps run without it; games need it";
-    BOOL any = NO, set2k = NO, system1k = NO;
-    for (int i = 0; i < studio2session_bios_count(); i++) {
-        const studio2_bios_info *b = studio2session_bios_info(i);
-        if (!b || !studio2session_bios_available(_session, i)) continue;
-        any = YES;
-        if (!strcmp(b->name, "studio2")) set2k = YES;
-        else if (!strcmp(b->name, "system")) system1k = YES;
-    }
-    if (set2k) return @"Imported (2K set)";
-    if (system1k) return @"Imported (1K system ROM)";
-    if (!any) return @"Built in — the RCA BIOS, public domain (Import BIOS overrides it)";
-    return @"Imported (MAME's 512-byte ROMs)";
-}
-
-- (void)refreshMachineSettings
-{
-    if (!_settingsWindow) return;
-    _biosStatus.stringValue = [self biosStatusText];
-}
-
-/* One row per connected gamepad -- its name, and which keypad it plays --
- * rebuilt when a pad comes or goes (the pad generation changes). */
-- (void)refreshPadList
-{
-    if (!_padRowsStack) return;
-    for (NSView *old in [_padRowsStack.arrangedSubviews copy]) {
-        [_padRowsStack removeArrangedSubview:old];
-        [old removeFromSuperview];
-    }
-    const int n = studio2session_gamepad_count(_session);
-    if (n == 0) {
-        NSTextField *none = [NSTextField labelWithString:@"No gamepads connected"];
-        none.textColor = NSColor.secondaryLabelColor;
-        [_padRowsStack addArrangedSubview:none];
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        char name[128];
-        studio2session_gamepad_name(_session, i, name, sizeof name);
-        const int eff = studio2session_gamepad_effective_port(_session, i);
-        NSTextField *label = [NSTextField labelWithString:(eff >= 0
-            ? [NSString stringWithFormat:@"%s  [keypad %c]", name, 'A' + eff]
-            : [NSString stringWithFormat:@"%s  [unused]", name])];
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        [label.widthAnchor constraintLessThanOrEqualToConstant:300].active = YES;
-        NSPopUpButton *port = [[NSPopUpButton alloc] init];
-        [port addItemsWithTitles:@[@"Automatic", @"Keypad A", @"Keypad B"]];
-        [port selectItemAtIndex:studio2session_gamepad_assignment(_session, i) + 1];
-        port.tag = i;
-        port.target = self;
-        port.action = @selector(padPortChanged:);
-        NSStackView *row = [NSStackView stackViewWithViews:@[label, port]];
-        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        row.spacing = 8;
-        [_padRowsStack addArrangedSubview:row];
-    }
-}
-
-- (void)padPortChanged:(NSPopUpButton *)sender
-{
-    studio2session_gamepad_assign(_session, (int)sender.tag, (int)sender.indexOfSelectedItem - 1);
-    [self refreshPadList];
-}
-
-/* Reset Controls: the default bindings back (the Controllers window reads
- * them again). */
-- (void)resetControls:(id)sender
-{
     (void)sender;
-    studio2session_bindings_reset(_session);
-    [_controllers refresh];
-    [self showToast:@"Default controls restored"];
+    studio2session_set_int(_session, "smooth", studio2session_get_int(_session, "smooth", 0) == 0);
+    [self applyDisplay];
+    [_settings refreshDisplay];
 }
 
-- (void)openControllers:(id)sender
-{
-    (void)sender;
-    [_controllers show];
-}
-
-- (void)volumeChanged:(NSSlider *)sender
-{
-    studio2session_set_volume(_session, (int)sender.integerValue);
-}
-
-- (void)aspectChanged:(NSPopUpButton *)sender
-{
-    [self setAspect:(int)sender.indexOfSelectedItem];
-}
-
-- (void)refreshWebUi
-{
-    if (!_webUiLabel) return;
-    const char *url = studio2session_fujinet_webui_url(_session);
-    _webUiLabel.stringValue = studio2session_fujinet_external(_session)
-        ? @"(FujiNet is external)"
-        : (studio2session_fujinet_running(_session) && url && url[0])
-            ? [NSString stringWithUTF8String:url] : @"(FujiNet is not running)";
-}
-
-/* The external-FujiNet address field: valid text (or none, meaning
- * 127.0.0.1:11518) is saved; anything else is shown in red and not saved. */
-- (void)externalAddrChanged:(id)sender
-{
-    NSTextField *field = sender;
-    NSString *text = [field.stringValue
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    char host[64];
-    int port;
-    if (studio2session_parse_hostport(text.UTF8String, host, sizeof host, &port) != 0) {
-        field.textColor = NSColor.systemRedColor;
-        return;
-    }
-    field.textColor = NSColor.controlTextColor;
-    studio2session_set_str(_session, "fujinet_external_addr", text.UTF8String);
-    _sessionDirty = YES;
-}
-
-- (void)settingChanged:(id)sender
-{
-    NSButton *box = sender;
-    const char *key = [box.identifier UTF8String];
-    const int value = box.state == NSControlStateValueOn ? 1 : 0;
-
-    if (!strcmp(key, "analog_joystick")) {
-        studio2session_set_analog(_session, value);
-        return;
-    }
-    studio2session_set_int(_session, key, value);
-    _sessionDirty = YES;
-    if (!strcmp(key, "fujinet_external")) _externalField.enabled = value != 0;
-}
+/* ---- settings (SettingsWindow.m) --------------------------------------------- */
 
 - (void)showSettings:(id)sender
 {
     (void)sender;
-    if (_settingsWindow) {
-        [self refreshMachineSettings];
-        [self refreshWebUi];
-        [self startSettingsTimer];
-        [_settingsWindow makeKeyAndOrderFront:nil];
-        return;
+    if (!_settings) {
+        __weak Studio2AppDelegate *weakSelf = self;
+        _settings = [[Studio2SettingsWindow alloc] initWithSession:_session];
+        _settings.onDisplay = ^{ [weakSelf applyDisplay]; };
+        _settings.onImportBios = ^BOOL { return [weakSelf importPickedBios]; };
+        _settings.onControls = ^(BOOL open) { [weakSelf controls:open]; };
+        _settings.onWebUI = ^{ [weakSelf openWebUI:nil]; };
+        _settings.onRestart = ^{ [weakSelf restartSession]; };
     }
-
-    _biosStatus = [NSTextField wrappingLabelWithString:@""];
-    _biosStatus.preferredMaxLayoutWidth = 340;
-    _biosImport = [NSButton buttonWithTitle:@"Import BIOS…" target:self action:@selector(importBios:)];
-    NSStackView *biosRow = [NSStackView stackViewWithViews:@[_biosStatus, _biosImport]];
-    biosRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    biosRow.alignment = NSLayoutAttributeCenterY;
-
-    _padRowsStack = [[NSStackView alloc] init];
-    _padRowsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    _padRowsStack.alignment = NSLayoutAttributeLeading;
-    _padRowsStack.spacing = 4;
-
-    _aspectPopup = [[NSPopUpButton alloc] init];
-    [_aspectPopup addItemsWithTitles:@[@"TV (4:3)", @"Square pixels"]];
-    [_aspectPopup selectItemAtIndex:(studio2session_get_int(_session, "aspect", 0) ? 1 : 0)];
-    _aspectPopup.target = self;
-    _aspectPopup.action = @selector(aspectChanged:);
-
-    NSSlider *volume = [NSSlider sliderWithValue:studio2session_get_int(_session, "volume", 100)
-                                        minValue:0 maxValue:100 target:self action:@selector(volumeChanged:)];
-    [volume.widthAnchor constraintEqualToConstant:220].active = YES;
-
-    NSButton *resetControls = [NSButton buttonWithTitle:@"Reset Controls" target:self action:@selector(resetControls:)];
-    NSButton *openControllers = [NSButton buttonWithTitle:@"Open Controllers" target:self action:@selector(openControllers:)];
-    NSStackView *controlsRow = [NSStackView stackViewWithViews:@[resetControls, openControllers]];
-    controlsRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    controlsRow.spacing = 8;
-
-    _externalField = [NSTextField textFieldWithString:
-        @(studio2session_get_str(_session, "fujinet_external_addr", ""))];
-    _externalField.placeholderString = @"127.0.0.1:11518";
-    _externalField.preferredMaxLayoutWidth = 240;
-    _externalField.enabled = studio2session_get_int(_session, "fujinet_external", 0) != 0;
-    _externalField.target = self;
-    _externalField.action = @selector(externalAddrChanged:);
-    [_externalField.cell setSendsActionOnEndEditing:YES];
-
-    _webUiLabel = [NSTextField labelWithString:@""];
-    _webUiLabel.selectable = YES;
-    NSButton *webUiOpen = [NSButton buttonWithTitle:@"Open" target:self action:@selector(openWebUI:)];
-    NSStackView *webUiRow = [NSStackView stackViewWithViews:@[_webUiLabel, webUiOpen]];
-    webUiRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-
-    NSArray<NSArray<NSView *> *> *rows = @[
-        @[ [self sectionLabel:@"Machine"], [self note:@"the BIOS applies with a power cycle when this window closes"] ],
-        @[ [NSTextField labelWithString:@"BIOS"], biosRow ],
-        @[ [NSTextField labelWithString:@""],
-           [self checkBoxForKey:"use_bios" title:@"Use the BIOS" fallback:1] ],
-        @[ [NSTextField labelWithString:@""],
-           [self note:@"off: the app's own stand-in always, which runs CONFIG and FujiNet apps but no games"] ],
-        @[ [self sectionLabel:@"Display"], [self note:@"applied immediately"] ],
-        @[ [NSTextField labelWithString:@"Picture"], _aspectPopup ],
-        @[ [self sectionLabel:@"Audio"], [self note:@"the volume applies immediately; audio on/off restarts the session"] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_audio" title:@"Audio" fallback:1] ],
-        @[ [NSTextField labelWithString:@"Volume"], volume ],
-        @[ [self sectionLabel:@"Input"], [self note:@"applied immediately; gamepads on/off restarts the session"] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_gamepad" title:@"Enable gamepads" fallback:1] ],
-        @[ [NSTextField labelWithString:@""],
-           [self checkBoxForKey:"analog_joystick" title:@"Analog sticks" fallback:1] ],
-        @[ [NSTextField labelWithString:@"Gamepads"], _padRowsStack ],
-        @[ [NSTextField labelWithString:@""], controlsRow ],
-        @[ [NSTextField labelWithString:@""],
-           [self note:@"keys and gamepad buttons are remapped in the Controllers window (F9)"] ],
-        @[ [self sectionLabel:@"FujiNet"], [self note:@"applied by restarting the session when this window closes"] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_fujinet" title:@"Enable FujiNet" fallback:1] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"fujinet_external" title:@"Use external FujiNet" fallback:0] ],
-        @[ [NSTextField labelWithString:@"Address:port"], _externalField ],
-        @[ [NSTextField labelWithString:@"Web UI"], webUiRow ],
-    ];
-
-    NSGridView *grid = [NSGridView gridViewWithViews:rows];
-    grid.rowSpacing = 8;
-    grid.columnSpacing = 12;
-    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-
-    NSStackView *root = [NSStackView stackViewWithViews:@[grid]];
-    root.orientation = NSUserInterfaceLayoutOrientationVertical;
-    root.alignment = NSLayoutAttributeLeading;
-    root.edgeInsets = NSEdgeInsetsMake(16, 16, 16, 16);
-
-    _settingsWindow = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, 640, 660)
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    _settingsWindow.title = @"Settings";
-    _settingsWindow.releasedWhenClosed = NO;
-    _settingsWindow.delegate = self;
-    {
-        /* the settings over a strip with the Help button */
-        NSButton *helpBtn = STUDIO2HelpButton(@"prefs/Machine");
-        NSStackView *wrap = [NSStackView stackViewWithViews:@[root, helpBtn]];
-        wrap.orientation = NSUserInterfaceLayoutOrientationVertical;
-        wrap.alignment = NSLayoutAttributeLeading;
-        wrap.edgeInsets = NSEdgeInsetsMake(0, 16, 12, 16);
-        _settingsWindow.contentView = wrap;
-        STUDIO2SetHelpContext(_settingsWindow, @"prefs/Machine");
-    }
-    [_settingsWindow center];
-
-    [self refreshMachineSettings];
-    [self refreshWebUi];
-    [self startSettingsTimer];
-    [_settingsWindow makeKeyAndOrderFront:nil];
+    [_settings show];
 }
 
-- (void)startSettingsTimer
+/* The Settings window's Open Controllers and Reset Controls. */
+- (void)controls:(BOOL)open
 {
-    [_settingsTimer invalidate];
-    _padGeneration = studio2session_gamepad_generation(_session);
-    [self refreshPadList];
-    _settingsTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        (void)t;
-        const unsigned gen = studio2session_gamepad_generation(self->_session);
-        if (gen != self->_padGeneration) { self->_padGeneration = gen; [self refreshPadList]; }
-    }];
-}
-
-- (void)windowWillClose:(NSNotification *)note
-{
-    if (note.object == _logWindow) {
-        [_logTimer invalidate];
-        _logTimer = nil;
+    if (open) {
+        [_controllers show];
         return;
     }
-    if (note.object != _settingsWindow) return;
-    [_settingsWindow makeFirstResponder:nil]; /* commit a field edit */
-    [_settingsTimer invalidate];
-    _settingsTimer = nil;
-    if (!_sessionDirty) return;
-    _sessionDirty = NO;
+    [_controllers refresh];
+    [self showToast:@"Default controls restored"];
+}
 
-    /* A power cycle for the machine options, a full restart if a host
-     * option changed: the session knows which. */
+/* A power cycle for the machine options, a full restart if a host option
+ * changed: the session knows which. */
+- (void)restartSession
+{
+    if (_terminating) return;
     if (studio2session_restart(_session) != 0)
         [self alert:@"Could not start" text:[self lastError]];
     else
         [self showToast:@"Settings applied: the console was power-cycled."];
     [self updateTitle];
+}
+
+- (void)windowWillClose:(NSNotification *)note
+{
+    if (note.object != _logWindow) return;
+    [_logTimer invalidate];
+    _logTimer = nil;
 }
 
 /* ---- FujiNet console log ------------------------------------------------------- */
